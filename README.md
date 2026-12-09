@@ -4,6 +4,8 @@ A minimal, 3D book that runs in the browser. Open the cover, turn
 the pages, and rotate or zoom the book directly on the canvas. No account,
 backend, or admin panel is needed.
 
+Live demo: <!-- https://ohvenus.vercel.app/ -->
+
 ## Try it locally
 
 You need Node.js and npm.
