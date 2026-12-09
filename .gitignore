@@ -1,0 +1,29 @@
+# Object file
+*.o
+
+# Ada Library Information
+*.ali
+
+LICENSE.txt*
+node_modules/
+dist/
+.vercel/
+
+# Local environment and generated files
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+
+# Backend and editor assets are not part of the public book-only project
+supabase/
+supabase-config.js
+open-book-9d546e.mjs
+assets/figma-textbox/
+assets/fonts/
+assets/ui/README.png
+assets/ui/arrow_left.png
+assets/ui/arrow_right.png
+assets/ui/divider.png
+

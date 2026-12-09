@@ -1,0 +1,1012 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oh, venus</title>
+<link rel="icon" type="image/png" href="./assets/ui/title_picture.png"><!-- ikon di samping judul tab "oh, venus" -->
+<style>
+  :root { color-scheme: light; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body { background: #f5f4f0; color: #2b2b2b; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #err {
+    position: fixed; inset: 0; display: none; place-content: center; padding: 28px;
+    overflow: auto; background: #f5f4f0;
+  }
+  #err div { max-width: 620px; margin: auto; }
+  #err h1 { margin: 0 0 12px; font-size: 20px; }
+  #err p { margin: 0 0 14px; }
+</style>
+
+<div id="err"><div>
+  <h1>Could not load three.js</h1>
+  <p>Three.js could not load. Make sure the local web server is running and the
+     project dependencies (node_modules/three) are available.</p>
+</div></div>
+
+<script type="importmap">
+{ "imports": { "three": "./node_modules/three/build/three.module.js",
+               "three/addons/": "./node_modules/three/examples/jsm/" } }
+</script>
+
+<script>
+  // A module that never finishes loading runs no code, so it cannot report its
+  // own failure. This classic script always runs; the module clears the timer.
+  window.__ok = false;
+  setTimeout(() => {
+    if (window.__ok) return;
+    document.getElementById('err').style.display = 'grid';
+  }, 8000);
+
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf5f4f0);
+
+const BOOK_WIDTH = 0.8;
+const HALF_WIDTH = BOOK_WIDTH / 2;
+const PAGE_GUTTER_HALF_GAP = 0.003;
+const PAGE_INNER_X = PAGE_GUTTER_HALF_GAP;
+const PAGE_OUTER_X = HALF_WIDTH - 0.02;
+const PAGE_LENGTH = PAGE_OUTER_X - PAGE_INNER_X;
+const PAGE_DEPTH = 0.52;
+const COVER_DEPTH = 0.56;
+const COVER_THICKNESS = 0.018;
+const PAGE_THICKNESS = 0.00055;
+const PAGE_CLEARANCE = 0.00012;
+// MORE PAGES: a thicker block and more loose, fanned leaves (was 0.064 / 0.02 / 5 leaves).
+const TOTAL_BLOCK_THICKNESS = 0.1;
+const MIN_BLOCK_THICKNESS = 0.03;
+const SEQUENCE_LEAF_COUNT = 0;
+const MANUAL_LEAF_COUNT = 20;      // every leaf is a real, clickable page
+const TOTAL_LEAF_COUNT = SEQUENCE_LEAF_COUNT + MANUAL_LEAF_COUNT;
+const BLOCK_TRANSFER_PER_LEAF =
+  (TOTAL_BLOCK_THICKNESS - 2 * MIN_BLOCK_THICKNESS) / TOTAL_LEAF_COUNT;
+// Vertical gap between loose leaves at the gutter, and how much each higher leaf
+// lifts toward the fore-edge so the sheets fan out like the reference photo.
+const LEAF_GAP = 0.00075;   // smaller gap because there are now many more leaves
+const LEAF_FAN = 2.2;
+// MORE CURVE: extra arch of every page surface (was PAGE_FAN * 0.11 = 0.0066).
+const PAGE_CURL = 0.03;
+const PAGE_SEGMENTS = 40;
+// Page-block profile (see blockTop): pages sink into the gutter, rise steeply, then
+// round off like a hill and drop toward the fore-edge, as in a real open book.
+const PAGE_GUTTER_LOW = 0.1;    // height at the gutter, as a fraction of the block thickness
+const PAGE_RISE_END = 0.35;     // how far from the gutter (0..1) the pages reach full height
+const PAGE_RISE_POWER = 3.0;    // >1 = steeper rise near the gutter
+const PAGE_OUTER_DROP = 0.25;   // how much the stack sags at the fore-edge
+const BLOCK_GUTTER_START = 0.002;
+const BLOCK_PROFILE_END = HALF_WIDTH - 0.022;
+const OPEN_DURATION = 2.2;   // only the cover now; the opening page-turn runs afterwards in real time
+const COVER_START = 0.7;
+const COVER_END = 2.1;
+const LEAF_START = 2.1;
+const LEAF_STAGGER = 0.3;      // slow, calm gimmick
+const LEAF_DURATION = 1.1;
+const FLIP_LIFT = 0.004;   // tiny clearance only: the turning page stays attached at the gutter (was 0.06)
+const GROUND_Y = -COVER_THICKNESS - 0.001;
+// Standing book: +PI/2 puts the front cover (book +y) toward the camera (+z),
+// spine on the left. Tipping back to 0 lays it flat with the front cover up.
+const STAND_TILT = Math.PI / 2;
+// Spine: a thin cloth band glued between the two covers. Like the real thing, the band
+// keeps the same width in both states (its width = the book thickness, i.e. the distance
+// between the back and front cover):
+//   closed -> it wraps the book thickness with only a slight rounded back,
+//   open   -> the same band unrolls flat under the gutter with a very shallow arch.
+const SPINE_ROUNDNESS = 0.08;    // closed: how far the back bulges, as a fraction of the band width
+const SPINE_OPEN_ARCH = 0.004;   // open: height of the shallow arch above the cover top
+const SPINE_THICKNESS = 0.003;   // cloth thickness
+const SPINE_POINTS = 24;
+
+const bookRoot = new THREE.Group();
+bookRoot.name = 'book-rig';
+scene.add(bookRoot);
+
+const coverMaterial = new THREE.MeshStandardMaterial({ color: '#101214', roughness: 0.88 });
+const spineMaterial = new THREE.MeshStandardMaterial({ color: '#050505', roughness: 0.82 });
+const pageMaterial = new THREE.MeshStandardMaterial({
+  color: '#f7f2df', emissive: '#423c30', emissiveIntensity: 0.22, roughness: 0.95,
+});
+const pageEdgeMaterial = new THREE.MeshStandardMaterial({ color: '#dfd2b3', roughness: 0.95 });
+pageMaterial.side = THREE.DoubleSide;
+pageEdgeMaterial.side = THREE.DoubleSide;
+// Paper layers on the fore-edge: subtle horizontal lines driven by world height.
+pageEdgeMaterial.onBeforeCompile = shader => {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying float vEdgeY;')
+    .replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nvEdgeY = (modelMatrix * vec4(position, 1.0)).y;');
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying float vEdgeY;')
+    .replace('#include <color_fragment>',
+      '#include <color_fragment>\n' +
+      'float layer = 0.5 + 0.5 * sin(vEdgeY * 7000.0);\n' +
+      'diffuseColor.rgb *= 0.84 + 0.16 * layer;');
+};
+
+// Cover board: rounded corners + small bevel, x in [0, HALF_WIDTH] (hinge at x = 0),
+// y in [-T/2, T/2], z in [-D/2, D/2]. Shared by the front and back cover.
+function makeBoardGeometry() {
+  const bevelSize = 0.0025;
+  const bevelThickness = 0.002;
+  const corner = 0.014;
+  const x0 = bevelSize;
+  const x1 = HALF_WIDTH - bevelSize;
+  const s = COVER_DEPTH / 2 - bevelSize;
+  const shape = new THREE.Shape();
+  shape.moveTo(x0 + corner, -s);
+  shape.lineTo(x1 - corner, -s);
+  shape.quadraticCurveTo(x1, -s, x1, -s + corner);
+  shape.lineTo(x1, s - corner);
+  shape.quadraticCurveTo(x1, s, x1 - corner, s);
+  shape.lineTo(x0 + corner, s);
+  shape.quadraticCurveTo(x0, s, x0, s - corner);
+  shape.lineTo(x0, -s + corner);
+  shape.quadraticCurveTo(x0, -s, x0 + corner, -s);
+  const depth = COVER_THICKNESS - 2 * bevelThickness;
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth, bevelEnabled: true, bevelSegments: 3, steps: 1, bevelSize, bevelThickness,
+  });
+  geometry.rotateX(-Math.PI / 2);
+  geometry.translate(0, -(depth / 2), 0);
+
+  // Split materials: 0 = thickness/sides, 1 = top surface (+y), 2 = bottom surface (-y).
+  // ExtrudeGeometry makes group 0 = lids (bottom half first, then top half), group 1 = sides.
+  // Triangles are classified by height (top lid / bottom lid / everything else),
+  // so this does not depend on ExtrudeGeometry's internal group order.
+  const pos = geometry.attributes.position;
+  const uv = geometry.attributes.uv;
+  const edgeY = COVER_THICKNESS / 2 - 1e-4;
+  const sideIdx = [], topIdx = [], botIdx = [];
+  for (let i = 0; i < pos.count; i += 3) {
+    const y0 = pos.getY(i), y1 = pos.getY(i + 1), y2 = pos.getY(i + 2);
+    const list = (y0 > edgeY && y1 > edgeY && y2 > edgeY) ? topIdx
+      : (y0 < -edgeY && y1 < -edgeY && y2 < -edgeY) ? botIdx : sideIdx;
+    list.push(i, i + 1, i + 2);
+  }
+  geometry.setIndex([...sideIdx, ...topIdx, ...botIdx]);
+  geometry.clearGroups();
+  geometry.addGroup(0, sideIdx.length, 0);
+  geometry.addGroup(sideIdx.length, topIdx.length, 1);
+  geometry.addGroup(sideIdx.length + topIdx.length, botIdx.length, 2);
+
+  // UV: map the cover surface to 0..1 so the image fits the whole cover.
+  // The bottom surface is mirrored so the image reads correctly from behind.
+  for (const [list, mirror] of [[topIdx, false], [botIdx, true]]) {
+    for (const i of list) {
+      const nx = THREE.MathUtils.clamp((pos.getX(i) - x0) / (x1 - x0), 0, 1);
+      const v = THREE.MathUtils.clamp((s - pos.getZ(i)) / (2 * s), 0, 1);
+      uv.setXY(i, mirror ? 1 - nx : nx, v);
+    }
+  }
+  uv.needsUpdate = true;
+  return geometry;
+}
+const boardGeometry = makeBoardGeometry();
+
+const backCover = new THREE.Mesh(boardGeometry, coverMaterial);
+backCover.name = 'back-cover';
+backCover.position.set(0, -COVER_THICKNESS / 2, 0);
+bookRoot.add(backCover);
+
+const frontCover = new THREE.Group();
+frontCover.name = 'front-cover-hinge';
+bookRoot.add(frontCover);
+const frontBoard = new THREE.Mesh(boardGeometry, coverMaterial);
+frontBoard.name = 'front-cover';
+frontCover.add(frontBoard);
+
+// Spine: its cross-section is rebuilt every frame (see updateSpine), so it can morph
+// from a rounded back (closed) to a gutter arch (open) at a constant width.
+const SPINE_DEPTH = COVER_DEPTH;   // same length as the covers, so the ends are flush
+const spine = new THREE.Mesh(new THREE.BufferGeometry(), spineMaterial);
+spine.name = 'spine';
+spineMaterial.side = THREE.DoubleSide;
+bookRoot.add(spine);
+
+function updateSpine(coverAmount, rightHeight) {
+  const yBottom = -COVER_THICKNESS + 0.0005;
+  const yTopClosed = rightHeight + COVER_THICKNESS + PAGE_CLEARANCE - 0.0005;
+  const width = yTopClosed - yBottom;   // band width: constant for both states
+  const outer = [];
+  for (let i = 0; i <= SPINE_POINTS; i++) {
+    const t = i / SPINE_POINTS;
+    const arc = 4 * t * (1 - t);   // 0 at both ends, 1 in the middle (gentle parabola)
+    // closed: runs bottom -> top along the left edge, bulging slightly to -x
+    const cx = -SPINE_ROUNDNESS * width * arc;
+    const cy = THREE.MathUtils.lerp(yBottom, yTopClosed, t);
+    // open: the same band, unrolled from the back cover (+x) to the front cover (-x)
+    const ox = width * (0.5 - t);
+    const oy = -0.002 + SPINE_OPEN_ARCH * arc;
+    outer.push([
+      THREE.MathUtils.lerp(cx, ox, coverAmount),
+      THREE.MathUtils.lerp(cy, oy, coverAmount),
+    ]);
+  }
+  // Thickness: toward the book (+x) when closed, downward when open.
+  const offX = THREE.MathUtils.lerp(SPINE_THICKNESS, 0, coverAmount);
+  const offY = THREE.MathUtils.lerp(0, -SPINE_THICKNESS, coverAmount);
+  const shape = new THREE.Shape();
+  shape.moveTo(outer[0][0], outer[0][1]);
+  for (let i = 1; i < outer.length; i++) shape.lineTo(outer[i][0], outer[i][1]);
+  for (let i = outer.length - 1; i >= 0; i--) shape.lineTo(outer[i][0] + offX, outer[i][1] + offY);
+  const geometry = new THREE.ExtrudeGeometry(shape, { depth: SPINE_DEPTH, bevelEnabled: false, steps: 1 });
+  geometry.translate(0, 0, -SPINE_DEPTH / 2);
+  spine.geometry.dispose();
+  spine.geometry = geometry;
+}
+
+const leftSide = new THREE.Group();
+leftSide.name = 'left-page-block';
+leftSide.scale.x = -1;
+leftSide.position.set(0, 0, 0);
+bookRoot.add(leftSide);
+
+function makeBlock(name, parent) {
+  const gridVertexCount = (PAGE_SEGMENTS + 1) * 2;
+  const positions = new Float32Array(gridVertexCount * 2 * 3);
+  const topIndices = [];
+  const edgeIndices = [];
+  for (let i = 0; i < PAGE_SEGMENTS; i++) {
+    const a = i * 2;
+    const b = (i + 1) * 2;
+    const c = b + 1;
+    const d = a + 1;
+    topIndices.push(a, d, c, a, c, b);
+    edgeIndices.push(a + gridVertexCount, c + gridVertexCount, d + gridVertexCount,
+      a + gridVertexCount, b + gridVertexCount, c + gridVertexCount);
+
+    const bottomA = a + gridVertexCount;
+    const bottomB = b + gridVertexCount;
+    edgeIndices.push(a, bottomA, bottomB, a, bottomB, b);
+    edgeIndices.push(d, c, c + gridVertexCount, d, c + gridVertexCount, d + gridVertexCount);
+  }
+  const innerA = 0, innerB = 1, innerBottomA = gridVertexCount, innerBottomB = gridVertexCount + 1;
+  const outerA = PAGE_SEGMENTS * 2, outerB = outerA + 1;
+  const outerBottomA = outerA + gridVertexCount, outerBottomB = outerB + gridVertexCount;
+  edgeIndices.push(innerA, innerB, innerBottomB, innerA, innerBottomB, innerBottomA);
+  edgeIndices.push(outerA, outerBottomA, outerBottomB, outerA, outerBottomB, outerB);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setIndex([...topIndices, ...edgeIndices]);
+  geometry.addGroup(0, topIndices.length, 1);
+  geometry.addGroup(topIndices.length, edgeIndices.length, 0);
+  const mesh = new THREE.Mesh(geometry, [pageEdgeMaterial, pageMaterial]);
+  mesh.name = name;
+  parent.add(mesh);
+  return mesh;
+}
+
+const rightBlock = makeBlock('right-text-block', bookRoot);
+const leftBlock = makeBlock('left-text-block', leftSide);
+
+// Frame the stable, parametric rig.
+const span = BOOK_WIDTH;
+const FOV = 45;
+const camera = new THREE.PerspectiveCamera(FOV, innerWidth / innerHeight, span / 100, span * 100);
+const dist = (span * 0.5) / Math.tan(THREE.MathUtils.degToRad(FOV * 0.5)) * 1.8;
+const cameraOffset = new THREE.Vector3(0.55, 1.65, 1.1).normalize();
+const openTarget = new THREE.Vector3(0, TOTAL_BLOCK_THICKNESS * 0.5, 0);
+// Centre of the standing book: x = half a cover, y = half the depth above the
+// ground, z = about half the book's thickness toward the camera.
+const closedTarget = new THREE.Vector3(0.2, COVER_DEPTH / 2 - COVER_THICKNESS, 0.05);
+const openCameraPosition = openTarget.clone().addScaledVector(cameraOffset, dist);
+const closedCameraPosition = closedTarget.clone().addScaledVector(
+  new THREE.Vector3(0.4, 0.45, 1.8).normalize(), dist * 0.82,
+);
+camera.position.copy(closedCameraPosition);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x998877, 1.15));
+const sun = new THREE.DirectionalLight(0xfff2e0, 2);
+sun.position.copy(openTarget).add(new THREE.Vector3(span * 3, span * 5, span * 3.5));
+sun.target.position.copy(openTarget);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+const shadowSpan = span * 1.3;
+Object.assign(sun.shadow.camera, {
+  left: -shadowSpan, right: shadowSpan, top: shadowSpan, bottom: -shadowSpan,
+  near: span * 0.1, far: span * 14,
+});
+sun.shadow.camera.updateProjectionMatrix();
+sun.shadow.bias = -0.00012;
+sun.shadow.normalBias = 0.02;
+scene.add(sun.target);
+scene.add(sun);
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(span * 24, span * 24),
+  new THREE.ShadowMaterial({ opacity: 0.2 }),
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = GROUND_Y;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(closedTarget);
+controls.enableDamping = true;
+controls.update();
+controls.minDistance = span * 0.8;
+controls.maxDistance = span * 5;
+
+// ---- Cover design (assets/ui/cover_book.png) + black thickness ----
+const COVER_IMAGE_PATH = './assets/ui/cover_book.png';
+const coverTexture = new THREE.TextureLoader().load(
+  COVER_IMAGE_PATH,
+  () => console.log('Cover loaded:', COVER_IMAGE_PATH),
+  undefined,
+  () => {
+    console.error('Cover image NOT found:', COVER_IMAGE_PATH);
+  },
+);
+coverTexture.colorSpace = THREE.SRGBColorSpace;
+coverTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+const coverArtMaterial = new THREE.MeshStandardMaterial({
+  map: coverTexture,
+  emissive: '#ffffff', emissiveMap: coverTexture, emissiveIntensity: 0.15,  // keeps the design colours bright
+  roughness: 0.85,
+});
+const blackEdge = new THREE.MeshStandardMaterial({ color: '#050505', roughness: 0.9 });
+
+// [sides/thickness, top surface (+y), bottom surface (-y)]
+frontBoard.material = [blackEdge, coverArtMaterial, blackEdge];   // design on the outer side of the front cover
+backCover.material  = [blackEdge, blackEdge, coverArtMaterial];   // design on the outer side of the back cover
+
+// ---- Judul buku di cover depan (assets/ui/book_title.png) ----
+// Judul digabung ke tekstur cover depan lewat canvas. Cover belakang tetap memakai desain aslinya.
+const TITLE_IMAGE_PATH = './assets/ui/book_title.png';
+const TITLE_WIDTH_RATIO = 0.62;   // lebar judul sebagai pecahan lebar cover (0..1)
+const TITLE_CENTER_X = 0.5;       // 0.5 = tepat di tengah horizontal
+const TITLE_CENTER_Y = 0.34;      // dari atas cover: 0.5 = tengah, makin kecil makin ke atas
+
+function loadImage(path) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Image NOT found: ' + path));
+    image.src = path;
+  });
+}
+
+Promise.all([loadImage(COVER_IMAGE_PATH), loadImage(TITLE_IMAGE_PATH)]).then(([cover, title]) => {
+  const canvas = document.createElement('canvas');
+  canvas.width = cover.naturalWidth;
+  canvas.height = cover.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(cover, 0, 0);
+
+  // Cover fisik berukuran HALF_WIDTH x COVER_DEPTH; ukuran judul dikoreksi supaya tidak gepeng
+  // walaupun gambar cover punya rasio berbeda dari cover fisiknya.
+  const titleW = canvas.width * TITLE_WIDTH_RATIO;
+  const physicalW = titleW * (HALF_WIDTH / canvas.width);
+  const physicalH = physicalW * (title.naturalHeight / title.naturalWidth);
+  const titleH = physicalH * (canvas.height / COVER_DEPTH);
+  ctx.drawImage(
+    title,
+    canvas.width * TITLE_CENTER_X - titleW / 2,
+    canvas.height * TITLE_CENTER_Y - titleH / 2,
+    titleW, titleH,
+  );
+
+  const frontTexture = new THREE.CanvasTexture(canvas);
+  frontTexture.colorSpace = THREE.SRGBColorSpace;
+  frontTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  const frontArtMaterial = new THREE.MeshStandardMaterial({
+    map: frontTexture,
+    emissive: '#ffffff', emissiveMap: frontTexture, emissiveIntensity: 0.15,
+    roughness: 0.85,
+  });
+  frontBoard.material = [blackEdge, frontArtMaterial, blackEdge];
+}).catch(error => console.error(error));
+
+// Every page face (front/back of each leaf + the two base pages) has its own material.
+// Blank pages share one texture; a face only gets its own canvas once it has content.
+const PAGE_BG = '#f7f2df';
+function makeFaceTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 768;
+  canvas.height = 1024;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = PAGE_BG;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return { canvas, texture };
+}
+const blankFace = makeFaceTexture();
+const faceMaterials = {};   // key -> material   (keys: f<i> = leaf front, b<i> = leaf back, baseL, baseR)
+const faceTextures = {};    // key -> { canvas, texture }  (only faces that have content)
+
+function makeSurfaceGeometry(reverse = false, mirrorU = false) {
+  const positions = new Float32Array((PAGE_SEGMENTS + 1) * 2 * 3);
+  const uvs = new Float32Array((PAGE_SEGMENTS + 1) * 2 * 2);
+  const indices = [];
+  for (let i = 0; i <= PAGE_SEGMENTS; i++) {
+    const u = i / PAGE_SEGMENTS;
+    for (let edge = 0; edge < 2; edge++) {
+      const vertex = i * 2 + edge;
+      uvs[vertex * 2] = mirrorU ? 1 - u : u;
+      uvs[vertex * 2 + 1] = 1 - edge;   // edge 0 is the far (-z) side = top of the page, so v = 1 (canvas top)
+    }
+  }
+  for (let i = 0; i < PAGE_SEGMENTS; i++) {
+    const a = i * 2;
+    const b = (i + 1) * 2;
+    const c = b + 1;
+    const d = a + 1;
+    if (reverse) indices.push(a, c, d, a, b, c);
+    else indices.push(a, d, c, a, c, b);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geometry.setIndex(indices);
+  return geometry;
+}
+
+function pageMaterialFor(key, doubleSided = false) {
+  const material = new THREE.MeshStandardMaterial({
+    map: blankFace.texture,
+    emissive: '#ffffff',
+    emissiveMap: blankFace.texture,
+    emissiveIntensity: 0.22,
+    roughness: 0.95,
+    side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+    // Constant bias only (factor 0). A slope-scaled factor explodes when the page is seen
+    // edge-on from the side and makes the pages poke through the spine as thin light lines.
+    polygonOffset: true,
+    polygonOffsetFactor: 0,
+    polygonOffsetUnits: -2,
+  });
+  faceMaterials[key] = material;
+  return material;
+}
+
+function makeBasePage(side, parent) {
+  // The left base page lives inside leftSide (mirrored + rotating with the cover),
+  // so it uses the same winding as the right one and only mirrors its UVs.
+  const mesh = new THREE.Mesh(
+    makeSurfaceGeometry(false, side === 'left'), pageMaterialFor(side === 'left' ? 'baseL' : 'baseR', true),
+  );
+  mesh.name = `${side}-base-page`;
+  parent.add(mesh);
+  return mesh;
+}
+
+const rightBasePage = makeBasePage('right', bookRoot);
+const leftBasePage = makeBasePage('left', leftSide);
+
+function makeLeaf(name, index) {
+  const group = new THREE.Group();
+  group.name = name;
+  const front = new THREE.Mesh(makeSurfaceGeometry(), pageMaterialFor(`f${index}`));
+  front.name = `${name}-front`;
+  const back = new THREE.Mesh(makeSurfaceGeometry(true, true), pageMaterialFor(`b${index}`));
+  back.name = `${name}-back`;
+  group.add(front, back);
+  bookRoot.add(group);
+  return { group, front, back };
+}
+
+const allLeaves = Array.from({ length: TOTAL_LEAF_COUNT }, (_, index) =>
+  makeLeaf(`leaf-${index}`, index),
+);
+
+function markBookShadows() {
+  bookRoot.traverse(object => {
+    if (object.isMesh) {
+      object.castShadow = true;
+      object.receiveShadow = true;
+    }
+  });
+}
+markBookShadows();
+
+function bump(u) {
+  return Math.sin(Math.PI * Math.pow(u, 0.7)) * 0.75 + 0.25 * u;
+}
+
+function blockTop(x, thickness) {
+  const u = THREE.MathUtils.clamp(
+    (Math.abs(x) - BLOCK_GUTTER_START) / (BLOCK_PROFILE_END - BLOCK_GUTTER_START), 0, 1,
+  );
+  const rise = 1 - Math.pow(1 - Math.min(u / PAGE_RISE_END, 1), PAGE_RISE_POWER);
+  const dome = 1 - PAGE_OUTER_DROP * u * u;
+  return thickness * (PAGE_GUTTER_LOW + (1 - PAGE_GUTTER_LOW) * rise * dome);
+}
+
+function pageTop(x, thickness, openAmount) {
+  return thickness + openAmount * (blockTop(x, thickness) - thickness);
+}
+
+function updateBlock(mesh, thickness, openAmount) {
+  const positions = mesh.geometry.attributes.position;
+  const gridVertexCount = (PAGE_SEGMENTS + 1) * 2;
+  for (let i = 0; i <= PAGE_SEGMENTS; i++) {
+    const u = i / PAGE_SEGMENTS;
+    const x = PAGE_INNER_X + PAGE_LENGTH * u;
+    const topY = thickness + openAmount * (blockTop(x, thickness) - thickness);
+    for (let edge = 0; edge < 2; edge++) {
+      const vertex = i * 2 + edge;
+      const z = edge === 0 ? -PAGE_DEPTH / 2 : PAGE_DEPTH / 2;
+      positions.setXYZ(vertex, x, topY, z);
+      positions.setXYZ(vertex + gridVertexCount, x, 0, z);
+    }
+  }
+  positions.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+  mesh.geometry.computeBoundingSphere();
+}
+
+function updateFlatPage(mesh, side, thickness, coverAmount, openAmount) {
+  const positions = mesh.geometry.attributes.position;
+  for (let i = 0; i <= PAGE_SEGMENTS; i++) {
+    const u = i / PAGE_SEGMENTS;
+    // Both pages use local x >= 0; the left one is mirrored by leftSide.scale.x = -1.
+    const x = PAGE_INNER_X + PAGE_LENGTH * u;
+    // MORE CURVE: the page arches up by PAGE_CURL (scaled by openAmount so a closed book stays flat).
+    const y = pageTop(x, thickness, openAmount) + PAGE_CLEARANCE + openAmount * PAGE_CURL * bump(u);
+    positions.setXYZ(i * 2, x, y, -PAGE_DEPTH / 2);
+    positions.setXYZ(i * 2 + 1, x, y, PAGE_DEPTH / 2);
+  }
+  positions.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+  mesh.geometry.computeBoundingSphere();
+}
+
+function setLeafPose(leaf, progress, startHeight, endHeight, startLayer, endLayer, openAmount) {
+  const t = THREE.MathUtils.clamp(progress, 0, 1);
+  const theta = Math.PI * t;
+  const lag = 0.8 * Math.sin(Math.PI * t);
+  const step = PAGE_LENGTH / PAGE_SEGMENTS;
+  const path = [[PAGE_GUTTER_HALF_GAP * Math.cos(theta), PAGE_GUTTER_HALF_GAP * Math.sin(theta)]];
+  let x = path[0][0];
+  let y = path[0][1];
+  for (let i = 0; i < PAGE_SEGMENTS; i++) {
+    const angle = theta - lag * (i / PAGE_SEGMENTS);
+    x += step * Math.cos(angle);
+    y += step * Math.sin(angle);
+    path.push([x, y]);
+  }
+  const currentHeight = THREE.MathUtils.lerp(startHeight, endHeight, t);
+  const layer = THREE.MathUtils.lerp(startLayer, endLayer, t);
+  const hingeY = THREE.MathUtils.lerp(
+    pageTop(PAGE_INNER_X, startHeight, openAmount),
+    pageTop(PAGE_INNER_X, endHeight, openAmount),
+    t,
+  ) + layer + FLIP_LIFT * Math.sin(Math.PI * t) * openAmount;
+  // Fan: higher leaves in the stack lift more toward the fore-edge, so the loose
+  // sheets spread out like layered curls instead of lying as parallel copies.
+  // While the leaf stands up, extra vertical curl/fan would stretch it away from the book,
+  // so those offsets fade out as the page rotates (full when lying flat, zero when upright).
+  const flat = Math.abs(Math.cos(theta));
+  const fanScale = layer * LEAF_FAN * openAmount * flat;
+  for (const [mesh, thicknessOffset] of [[leaf.front, PAGE_THICKNESS / 2], [leaf.back, -PAGE_THICKNESS / 2]]) {
+    const positions = mesh.geometry.attributes.position;
+    for (let i = 0; i <= PAGE_SEGMENTS; i++) {
+      const u = i / PAGE_SEGMENTS;
+      const [px, py] = path[i];
+      const curve = pageTop(Math.abs(px), currentHeight, openAmount) -
+        pageTop(PAGE_INNER_X, currentHeight, openAmount);
+      const surfaceY = hingeY + py + curve
+        + openAmount * flat * PAGE_CURL * bump(u)
+        + fanScale * Math.pow(u, 1.6)
+        + thicknessOffset;
+      positions.setXYZ(i * 2, px, surfaceY, -PAGE_DEPTH / 2);
+      positions.setXYZ(i * 2 + 1, px, surfaceY, PAGE_DEPTH / 2);
+    }
+    positions.needsUpdate = true;
+    mesh.geometry.computeVertexNormals();
+    mesh.geometry.computeBoundingSphere();
+  }
+}
+
+let bookProgress = 0;
+let bookTarget = 0;
+let progressVelocity = 0;
+let transitionActive = false;
+let isFlipping = false;
+let openingFlipPlayed = false;
+// holdFlat = the book stays lying flat (no standing animation, camera untouched).
+// Used when the cover is closed by clicking the left page at the very start of the book.
+let holdFlat = false;
+// Continuous page turning: every leaf has its own tween, so you can click several
+// times in a row and the pages overlap. For manual leaves (index >= SEQUENCE_LEAF_COUNT)
+// cur = 0 (right) .. 1 (left). For the opening leaves cur is an "un-turn" amount on top
+// of the opening animation (0 = default, turned left; 1 = turned back to the right).
+const FLIP_TIME = 0.85;
+const OPENING_FLIP_COUNT = 3;        // pages that turn right -> left after the cover opens
+const OPENING_FLIP_SPEED = 1.5;      // >1 = slower (each page takes ~1 s)
+const OPENING_FLIP_STAGGER = 0.35;   // seconds between the pages
+const flipState = Array.from({ length: TOTAL_LEAF_COUNT }, () => (
+  { cur: 0, target: 0, from: 0, elapsed: 0, dur: 1 }
+));
+const onLeft = Array(TOTAL_LEAF_COUNT).fill(false);   // is leaf i lying on the left page now?
+function resetLeafLogic() {
+  flipState.forEach(s => { s.cur = 0; s.target = 0; s.from = 0; s.elapsed = 0; });
+  onLeft.forEach((_, i) => { onLeft[i] = i < SEQUENCE_LEAF_COUNT; });
+  isFlipping = false;
+}
+resetLeafLogic();
+let currentLeftBlockHeight = MIN_BLOCK_THICKNESS;
+let currentRightBlockHeight = TOTAL_BLOCK_THICKNESS - MIN_BLOCK_THICKNESS;
+
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function easeInOutSine(t) {
+  return -(Math.cos(Math.PI * t) - 1) / 2;
+}
+
+function applyProgress(progress, updateCamera = true) {
+  const p = THREE.MathUtils.clamp(progress, 0, 1);
+  // Flat mode: the book never stands up; p only drives the cover (0.7 .. 2.2 on the timeline).
+  const time = holdFlat ? COVER_START + p * (OPEN_DURATION - COVER_START) : p * OPEN_DURATION;
+  const flatten = holdFlat ? 1 : easeInOutSine(THREE.MathUtils.clamp(time / 1.6, 0, 1));
+  const coverAmount = easeInOutCubic(
+    THREE.MathUtils.clamp((time - COVER_START) / (COVER_END - COVER_START), 0, 1),
+  );
+  const leafProgress = allLeaves.map((_, index) => {
+    const extra = flipState[index].cur;
+    if (index >= SEQUENCE_LEAF_COUNT) return extra;
+    const start = LEAF_START + index * LEAF_STAGGER;
+    const timed = easeInOutCubic(THREE.MathUtils.clamp((time - start) / LEAF_DURATION, 0, 1));
+    return timed * (1 - extra);
+  });
+  const turnedAmount = leafProgress.reduce((sum, value) => sum + value, 0);
+  const leftHeight = MIN_BLOCK_THICKNESS + BLOCK_TRANSFER_PER_LEAF * turnedAmount;
+  const rightHeight = TOTAL_BLOCK_THICKNESS - leftHeight;
+  const openAmount = coverAmount;
+  currentLeftBlockHeight = leftHeight;
+  currentRightBlockHeight = rightHeight;
+
+  // Tip the book from standing (front cover toward camera) to lying flat, keeping
+  // its lowest edge on the ground the whole way.
+  const tilt = THREE.MathUtils.lerp(STAND_TILT, 0, flatten);
+  bookRoot.rotation.x = tilt;
+  bookRoot.position.set(
+    0,
+    COVER_THICKNESS * (Math.cos(tilt) - 1) + (COVER_DEPTH / 2) * Math.sin(tilt),
+    0,
+  );
+
+  updateBlock(rightBlock, rightHeight, openAmount);
+  updateBlock(leftBlock, leftHeight, openAmount);
+
+  frontCover.rotation.z = Math.PI * coverAmount;
+  frontCover.position.y = THREE.MathUtils.lerp(
+    rightHeight + COVER_THICKNESS / 2 + PAGE_CLEARANCE,
+    -COVER_THICKNESS / 2,
+    coverAmount,
+  );
+
+  // The left page block is glued to the inside of the front cover, so it
+  // rotates with it instead of sliding.
+  const coverAngle = Math.PI * coverAmount;
+  leftSide.rotation.z = Math.PI + coverAngle;
+  leftSide.position.set(
+    (COVER_THICKNESS / 2) * Math.sin(coverAngle),
+    frontCover.position.y - (COVER_THICKNESS / 2) * Math.cos(coverAngle),
+    0,
+  );
+
+  // Spine morphs between the rounded back (closed) and the gutter arch (open).
+  updateSpine(coverAmount, rightHeight);
+
+  updateFlatPage(rightBasePage, 'right', rightHeight, coverAmount, openAmount);
+  updateFlatPage(leftBasePage, 'left', leftHeight, coverAmount, openAmount);
+
+  allLeaves.forEach((leaf, index) => {
+    // Layers only exist while the book is open, so a closed book stays flat under its cover.
+    const startLayer = ((TOTAL_LEAF_COUNT - 1 - index) * LEAF_GAP + PAGE_CLEARANCE) * openAmount;
+    const endLayer = ((index + 1) * LEAF_GAP + PAGE_CLEARANCE) * openAmount;
+    setLeafPose(leaf, leafProgress[index], rightHeight, leftHeight, startLayer, endLayer, openAmount);
+  });
+
+  if (updateCamera) {
+    camera.position.lerpVectors(closedCameraPosition, openCameraPosition, flatten);
+    controls.target.lerpVectors(closedTarget, openTarget, flatten);
+    controls.update();
+  }
+}
+
+function startLeafTween(i, target, speed = 1, delay = 0) {
+  const s = flipState[i];
+  s.from = s.cur;
+  s.target = target;
+  s.elapsed = -delay;
+  s.dur = Math.max(0.12, Math.abs(target - s.cur) * FLIP_TIME * speed);
+  isFlipping = true;
+}
+
+function canFlip() {
+  return bookTarget === 1 && bookProgress >= 0.999 && !transitionActive;
+}
+
+// Right page clicked: turn the next leaf from right to left.
+function turnNext() {
+  if (!canFlip()) return;
+  const i = onLeft.indexOf(false);
+  if (i === -1) return;
+  onLeft[i] = true;
+  startLeafTween(i, i < SEQUENCE_LEAF_COUNT ? 0 : 1);
+}
+
+// Left page clicked: turn the last turned leaf back from left to right.
+function turnPrev() {
+  if (!canFlip()) return;
+  const i = onLeft.lastIndexOf(true);
+  if (i < OPENING_FLIP_COUNT) {
+    // Nothing left to turn back: close the cover in place (book stays where it is).
+    // Ignore the click while the opening page-turn is still playing.
+    if (flipState.slice(0, OPENING_FLIP_COUNT).some(s => s.cur !== s.target)) return;
+    setBookOpen(false, true);
+    return;
+  }
+  onLeft[i] = false;
+  startLeafTween(i, i < SEQUENCE_LEAF_COUNT ? 1 : 0);
+}
+
+function playOpeningFlip() {
+  for (let i = 0; i < OPENING_FLIP_COUNT; i++) {
+    onLeft[i] = true;
+    startLeafTween(i, 1, OPENING_FLIP_SPEED, i * OPENING_FLIP_STAGGER);
+  }
+}
+
+function setBookOpen(open, flat = false) {
+  // Closing: no page flip-back animation. The leaves are reset instantly
+  // (resetLeafLogic below) and the cover closes right away.
+  const nextTarget = open ? 1 : 0;
+  if (bookTarget === nextTarget) return;
+  if (!open) {
+    if (flat) holdFlat = true;                       // close in place, book stays lying flat
+    else if (bookProgress >= 0.999) holdFlat = false; // normal close: book stands up again
+  }
+  // Opening keeps the current mode: a book that was closed flat opens flat again.
+  bookTarget = nextTarget;
+  openingFlipPlayed = false;
+  transitionActive = true;
+  controls.enabled = false;
+  controls.enableDamping = false;
+  renderer.domElement.style.cursor = 'pointer';
+
+  resetLeafLogic();
+}
+
+const bookRaycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+let pointerDown = null;
+renderer.domElement.style.cursor = 'pointer';
+renderer.domElement.addEventListener('pointerdown', event => {
+  pointerDown = { x: event.clientX, y: event.clientY };
+});
+renderer.domElement.addEventListener('pointerup', event => {
+  if (!pointerDown) return;
+  const start = pointerDown;
+  const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+  pointerDown = null;
+  if (moved > 5) return;   // it was a drag (orbit), not a click
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.set(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    -((event.clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  bookRoot.updateMatrixWorld(true);
+  bookRaycaster.setFromCamera(pointer, camera);
+  const hit = bookRaycaster.intersectObject(bookRoot, true)[0];
+  if (!hit) return;
+
+  // Closed book: click the cover to open it.
+  if (bookTarget === 0 && bookProgress === 0) { setBookOpen(true); return; }
+
+  // Open book: right half turns the next page, left half turns the previous page back.
+  const local = bookRoot.worldToLocal(hit.point.clone());
+  if (local.x >= 0) turnNext(); else turnPrev();
+});
+
+// ===== Arrow flip: satu arrow di samping buku, sesuai sisi yang di-hover =====
+// ===== Lorem ipsum on the opening leaves (justified) =====
+// The OPENING_FLIP_COUNT leaves that turn when the book opens (leaf 0..2) get lorem ipsum on
+// BOTH sides: f<i> is the right-hand face before the turn, b<i> the left-hand face after it.
+// So after the opening animation the left page (back of leaf 2) is full of text, and the right
+// page (front of leaf 3) is the first blank page.
+const LOREM_PARAGRAPHS = [
+  'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.',
+  'Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo.',
+  'Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem.',
+  'Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur. Quis autem vel eum iure reprehenderit qui in ea voluptate velit esse quam nihil molestiae consequatur, vel illum qui dolorem eum fugiat quo voluptas nulla pariatur.',
+  'At vero eos et accusamus et iusto odio dignissimos ducimus qui blanditiis praesentium voluptatum deleniti atque corrupti quos dolores et quas molestias excepturi sint occaecati cupiditate non provident, similique sunt in culpa qui officia deserunt mollitia animi, id est laborum et dolorum fuga.',
+  'Et harum quidem rerum facilis est et expedita distinctio. Nam libero tempore, cum soluta nobis est eligendi optio cumque nihil impedit quo minus id quod maxime placeat facere possimus, omnis voluptas assumenda est, omnis dolor repellendus. Temporibus autem quibusdam et aut officiis debitis aut rerum necessitatibus saepe eveniet.',
+].map(paragraph => paragraph.split(/\s+/));
+const LOREM_FONT = '30px Georgia, serif';
+const LOREM_LEFT = 74;        // left margin on the 768 x 1024 page canvas
+const LOREM_WIDTH = 620;      // text column width (74 .. 694)
+const LOREM_TOP = 96;
+const LOREM_LINE_HEIGHT = 43;
+const LOREM_LINES = 19;       // lines per page -> the page is filled
+const LOREM_INDENT = 30;      // first-line indent of each paragraph
+function paintLoremFace(key, cursor) {
+  let face = faceTextures[key];
+  if (!face) { face = makeFaceTexture(); faceTextures[key] = face; }
+  const { canvas, texture } = face;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = PAGE_BG;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#27282a';
+  ctx.font = LOREM_FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  const spaceWidth = ctx.measureText(' ').width;
+
+  for (let line = 0; line < LOREM_LINES; line++) {
+    const paragraph = LOREM_PARAGRAPHS[cursor.paragraph % LOREM_PARAGRAPHS.length];
+    const indent = cursor.word === 0 ? LOREM_INDENT : 0;
+    const available = LOREM_WIDTH - indent;
+    const items = [];
+    let used = 0;
+    while (cursor.word < paragraph.length) {
+      const word = paragraph[cursor.word];
+      const width = ctx.measureText(word).width;
+      const next = used + (items.length ? spaceWidth : 0) + width;
+      if (items.length && next > available) break;
+      items.push({ word, width });
+      used = next;
+      cursor.word++;
+    }
+    const endsParagraph = cursor.word >= paragraph.length;
+    const gaps = items.length - 1;
+    const wordsWidth = items.reduce((sum, item) => sum + item.width, 0);
+    // Justify: spread the leftover width over the gaps. The last line of a paragraph stays left-aligned.
+    const gap = !endsParagraph && gaps > 0 ? (available - wordsWidth) / gaps : spaceWidth;
+    let x = LOREM_LEFT + indent;
+    for (const item of items) {
+      ctx.fillText(item.word, x, LOREM_TOP + line * LOREM_LINE_HEIGHT);
+      x += item.width + gap;
+    }
+    if (endsParagraph) { cursor.paragraph++; cursor.word = 0; }
+  }
+
+  texture.needsUpdate = true;
+  const material = faceMaterials[key];
+  material.map = texture;
+  material.emissiveMap = texture;
+  material.needsUpdate = true;
+}
+
+function paintOpeningLorem() {
+  const cursor = { paragraph: 0, word: 0 };
+  for (let i = 0; i < OPENING_FLIP_COUNT; i++) {
+    for (const key of [`f${i}`, `b${i}`]) {
+      // sisi belakang lembar terakhir = halaman kiri yang terlihat setelah flip: dibiarkan kosong
+      if (key === `b${OPENING_FLIP_COUNT - 1}`) continue;
+      paintLoremFace(key, cursor);
+    }
+  }
+}
+paintOpeningLorem();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function updateBookProgress(delta) {
+  const responseTime = bookTarget > bookProgress ? 0.7 : 1.0;   // closing is slower/softer than opening
+  const omega = 2 / responseTime;
+  const offset = bookProgress - bookTarget;
+  const decay = Math.exp(-omega * delta);
+  const temp = (progressVelocity + omega * offset) * delta;
+  progressVelocity = (progressVelocity - omega * temp) * decay;
+  const next = bookTarget + (offset + temp) * decay;
+  bookProgress = THREE.MathUtils.clamp(next, 0, 1);
+
+  // Start the opening page-turn as soon as the cover is open. The spring takes a long time to
+  // settle its last fraction, and waiting for that made the pages start seconds too late.
+  if (bookTarget === 1 && !openingFlipPlayed && bookProgress >= 0.8) {
+    openingFlipPlayed = true;
+    playOpeningFlip();
+  }
+
+  if (Math.abs(bookTarget - bookProgress) < 0.003 && Math.abs(progressVelocity) < 0.015) {
+    bookProgress = bookTarget;
+    progressVelocity = 0;
+    transitionActive = false;
+    controls.enabled = true;
+    controls.enableDamping = true;
+  }
+}
+
+function updateLeafFlips(delta) {
+  let active = false;
+  for (const s of flipState) {
+    if (s.cur === s.target) continue;
+    s.elapsed = Math.min(s.elapsed + delta, s.dur);
+    const t = Math.max(0, s.elapsed) / s.dur;
+    if (s.elapsed >= s.dur) {
+      s.cur = s.target;
+    } else {
+      s.cur = THREE.MathUtils.lerp(s.from, s.target, easeInOutCubic(t));
+      active = true;
+    }
+  }
+  isFlipping = active;
+}
+
+function debugSnapshot() {
+  const meshes = [];
+  bookRoot.traverse(object => { if (object.isMesh) meshes.push(object); });
+  return {
+    progress: bookProgress,
+    rootRotationX: bookRoot.rotation.x,
+    coverRotationZ: frontCover.rotation.z,
+    leftBlockHeight: currentLeftBlockHeight,
+    rightBlockHeight: currentRightBlockHeight,
+    leftCoverOffset: leftSide.position.x,
+    meshCount: meshes.length,
+    visibleMeshes: meshes.filter(mesh => mesh.visible).length,
+  };
+}
+
+applyProgress(0);
+if (new URLSearchParams(location.search).get('debugBook') === '1') {
+  window.__book = {
+    // flip = number of extra (manual) leaves already turned to the left
+    setProgress(progress, flip = 0) {
+      bookProgress = THREE.MathUtils.clamp(progress, 0, 1);
+      bookTarget = bookProgress;
+      progressVelocity = 0;
+      transitionActive = false;
+      resetLeafLogic();
+      for (let k = 0; k < flip; k++) {
+        const i = SEQUENCE_LEAF_COUNT + k;
+        if (i >= TOTAL_LEAF_COUNT) break;
+        flipState[i].cur = flipState[i].target = 1;
+        onLeft[i] = true;
+      }
+      controls.enabled = false;
+      applyProgress(bookProgress);
+      renderer.render(scene, camera);
+      return debugSnapshot();
+    },
+    snapshot: debugSnapshot,
+    camera, controls,
+  };
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const delta = Math.min(clock.getDelta(), 0.05);
+  let updatePose = false;
+  if (transitionActive) {
+    updateBookProgress(delta);
+    updatePose = true;
+  }
+  if (isFlipping) {
+    updateLeafFlips(delta);
+    updatePose = true;
+  }
+  if (updatePose) applyProgress(bookProgress, transitionActive && !holdFlat);
+  controls.update();
+  renderer.render(scene, camera);
+});
+window.__ok = true;   // we got here, so the "could not load" notice stays hidden
+</script>
+</html>
